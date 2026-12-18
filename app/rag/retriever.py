@@ -2,9 +2,9 @@
 
 import psycopg
 from langchain_core.tools import tool
-from langchain_openai import OpenAIEmbeddings
 
 from app.config import get_settings
+from app.rag.embeddings import embed_texts
 
 DEFAULT_TOP_K = 4
 DEFAULT_MIN_SIMILARITY = 0.35
@@ -17,12 +17,11 @@ def query_policy_chunks(
 ) -> list[dict]:
     """Query pgvector for policy chunks above the similarity threshold."""
     settings = get_settings()
-    api_key = settings.openai_api_key or settings.llm_api_key
+    api_key = settings.llm_api_key or settings.openai_api_key
     if not api_key:
         return []
 
-    embedder = OpenAIEmbeddings(model=settings.embedding_model, api_key=api_key)
-    query_vec = embedder.embed_query(query)
+    query_vec = embed_texts([query])[0]
     vec_literal = "[" + ",".join(f"{v:.8f}" for v in query_vec) + "]"
 
     with psycopg.connect(settings.readonly_database_url) as conn:

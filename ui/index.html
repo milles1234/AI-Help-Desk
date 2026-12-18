@@ -161,22 +161,37 @@
       chatLog.scrollTop = chatLog.scrollHeight;
     }
 
+    function speakInBrowser(text) {
+      if (!text || !("speechSynthesis" in window)) return;
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(text);
+      window.speechSynthesis.speak(utterance);
+    }
+
     async function sendText() {
       const text = questionInput.value.trim();
       if (!text) return;
       questionInput.value = "";
       appendMessage("user", text);
 
-      const { employee_id, role } = getSession();
-      const res = await fetch(`${API_BASE}/chat`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: text, employee_id, role, thread_id: threadId }),
-      });
-      const data = await res.json();
-      threadId = data.thread_id || threadId;
-      const meta = data.guard_decision ? `guard=${data.guard_decision}` : "";
-      appendMessage("bot", data.answer || "(no response)", meta);
+      try {
+        const { employee_id, role } = getSession();
+        const res = await fetch(`${API_BASE}/chat`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ message: text, employee_id, role, thread_id: threadId }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          appendMessage("bot", `Error: ${data.detail || res.statusText}`);
+          return;
+        }
+        threadId = data.thread_id || threadId;
+        const meta = data.guard_decision ? `guard=${data.guard_decision}` : "";
+        appendMessage("bot", data.answer || "(no response)", meta);
+      } catch (err) {
+        appendMessage("bot", `Request failed: ${err.message}`);
+      }
     }
 
     sendBtn.addEventListener("click", sendText);
@@ -187,33 +202,68 @@
     micBtn.addEventListener("click", async () => {
       if (mediaRecorder && mediaRecorder.state === "recording") {
         mediaRecorder.stop();
-        micBtn.textContent = "Mic";
+        micBtn.textContent = "Transcribing...";
+        micBtn.disabled = true;
         micBtn.classList.remove("recording");
         return;
       }
 
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        appendMessage("bot", "Microphone access is not supported in this browser context (requires localhost or HTTPS).");
+        return;
+      }
+
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } catch (err) {
+        appendMessage("bot", `Microphone permission error: ${err.message}`);
+        return;
+      }
+
       audioChunks = [];
-      mediaRecorder = new MediaRecorder(stream);
-      mediaRecorder.ondataavailable = (e) => audioChunks.push(e.data);
+      const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+        ? "audio/webm;codecs=opus"
+        : (MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "");
+      mediaRecorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+
+      mediaRecorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) audioChunks.push(e.data);
+      };
+
       mediaRecorder.onstop = async () => {
-        const blob = new Blob(audioChunks, { type: "audio/webm" });
-        const form = new FormData();
-        const { employee_id, role } = getSession();
-        form.append("audio", blob, "recording.webm");
-        form.append("employee_id", employee_id);
-        form.append("role", role);
-        if (threadId) form.append("thread_id", threadId);
+        stream.getTracks().forEach((track) => track.stop());
+        try {
+          const blob = new Blob(audioChunks, { type: mimeType || "audio/webm" });
+          const form = new FormData();
+          const { employee_id, role } = getSession();
+          form.append("audio", blob, "recording.webm");
+          form.append("employee_id", employee_id);
+          form.append("role", role);
+          if (threadId) form.append("thread_id", threadId);
 
-        const res = await fetch(`${API_BASE}/voice`, { method: "POST", body: form });
-        const data = await res.json();
-        threadId = data.thread_id || threadId;
-        appendMessage("user", data.transcript || "(voice input)");
-        appendMessage("bot", data.answer || "(no response)", `channel=voice, guard=${data.guard_decision}`);
+          const res = await fetch(`${API_BASE}/voice`, { method: "POST", body: form });
+          const data = await res.json();
+          if (!res.ok) {
+            appendMessage("bot", `Voice error: ${data.detail || res.statusText}`);
+            return;
+          }
 
-        if (data.audio_base64) {
-          const audio = new Audio(`data:${data.audio_mime || "audio/mpeg"};base64,${data.audio_base64}`);
-          audio.play();
+          threadId = data.thread_id || threadId;
+          appendMessage("user", data.transcript || "(voice input)");
+          appendMessage("bot", data.answer || "(no response)", `channel=voice, guard=${data.guard_decision}`);
+
+          if (data.audio_base64) {
+            const audio = new Audio(`data:${data.audio_mime || "audio/mpeg"};base64,${data.audio_base64}`);
+            audio.play();
+          } else if (data.answer) {
+            speakInBrowser(data.answer);
+          }
+        } catch (err) {
+          appendMessage("bot", `Voice request failed: ${err.message}`);
+        } finally {
+          micBtn.textContent = "Mic";
+          micBtn.disabled = false;
         }
       };
 

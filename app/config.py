@@ -8,15 +8,19 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     llm_api_key: str = ""
-    model_name: str = "gpt-4o-mini"
-    embedding_model: str = "text-embedding-3-small"
+    llm_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
+    model_name: str = "gemini-3.5-flash-lite"
+    embedding_model: str = "gemini-embedding-001"
+    embedding_dimensions: int = 1536
 
     database_url: str = "postgresql://helpdesk:password@postgres:5432/helpdesk"
     readonly_database_url: str = "postgresql://readonly:password@postgres:5432/helpdesk"
     mcp_server_url: str = "http://mcp_server:8001/sse"
 
-    stt_provider: str = "whisper"
-    tts_provider: str = "openai"
+    stt_provider: str = "faster_whisper"
+    whisper_model_size: str = "base"
+    whisper_compute_type: str = "int8"
+    tts_provider: str = "browser"
     openai_api_key: str = ""
     deepgram_api_key: str = ""
     elevenlabs_api_key: str = ""

@@ -42,6 +42,7 @@ services:
       - ./app:/app/app
       - ./data:/app/data
       - ./tests:/app/tests
+      - whisper_cache:/root/.cache/huggingface
     depends_on:
       postgres:
         condition: service_healthy
@@ -62,3 +63,4 @@ services:
 
 volumes:
   pgdata:
+  whisper_cache:

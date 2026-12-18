@@ -8,10 +8,10 @@ from pathlib import Path
 import re
 
 import psycopg
-from langchain_openai import OpenAIEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 from app.config import get_settings
+from app.rag.embeddings import embed_texts
 
 POLICIES_DIR = Path(__file__).resolve().parents[2] / "data" / "policies"
 
@@ -65,10 +65,6 @@ def _split_markdown_by_sections(doc_name: str, text: str) -> list[dict]:
 def ingest_policies(policies_dir: Path = POLICIES_DIR) -> int:
     """Chunk, embed, and store all policy Markdown files in pgvector."""
     settings = get_settings()
-    api_key = settings.openai_api_key or settings.llm_api_key
-    if not api_key:
-        raise RuntimeError("Set OPENAI_API_KEY or LLM_API_KEY in .env before running ingestion.")
-
     policy_files = sorted(policies_dir.glob("*.md"))
     if not policy_files:
         raise FileNotFoundError(f"No Markdown policy files found in {policies_dir}")
@@ -78,8 +74,7 @@ def ingest_policies(policies_dir: Path = POLICIES_DIR) -> int:
         content = path.read_text(encoding="utf-8")
         all_chunks.extend(_split_markdown_by_sections(path.name, content))
 
-    embedder = OpenAIEmbeddings(model=settings.embedding_model, api_key=api_key)
-    vectors = embedder.embed_documents([chunk["content"] for chunk in all_chunks])
+    vectors = embed_texts([chunk["content"] for chunk in all_chunks])
 
     with psycopg.connect(settings.database_url) as conn:
         with conn.cursor() as cur:

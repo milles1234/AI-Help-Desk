@@ -5,13 +5,16 @@ from openai import OpenAI
 from app.config import get_settings
 
 
-def synthesize_speech(redacted_text: str) -> bytes:
-    """Convert already-redacted text to MP3 audio bytes.
+def synthesize_speech(redacted_text: str) -> bytes | None:
+    """Convert already-redacted text to MP3 audio bytes, or None for browser/disabled TTS.
 
     IMPORTANT: Only pass PII-redacted output from `output_guard` to this function.
     """
     settings = get_settings()
     provider = settings.tts_provider.lower().strip()
+
+    if provider in {"browser", "none", ""}:
+        return None
 
     if provider == "openai":
         api_key = settings.openai_api_key or settings.llm_api_key

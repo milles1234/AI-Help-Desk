@@ -9,12 +9,14 @@ Run local unit checks with pytest:
 
 from dataclasses import dataclass
 import os
+from types import SimpleNamespace
 
 import httpx
 
 from app.guardrails.injection import detect_prompt_injection
 from app.guardrails.pii import redact_pii
 from app.guardrails.scope import classify_scope
+from app.voice import stt, tts
 from app.voice.stt import normalize_spoken_employee_id
 from mcp_server.server import authorize_employee_access
 
@@ -65,6 +67,40 @@ def test_spoken_id_normalization() -> None:
     text, changed = normalize_spoken_employee_id("How many leave days does E one oh two have left?")
     assert changed is True
     assert "E102" in text
+
+
+def test_faster_whisper_transcription(monkeypatch) -> None:
+    class FakeModel:
+        def transcribe(self, audio_stream, beam_size=1):
+            assert audio_stream.read() == b"fake-webm-bytes"
+            return [SimpleNamespace(text="How many leave days does E one oh two have")], None
+
+    monkeypatch.setattr(stt, "_get_faster_whisper_model", lambda size, compute: FakeModel())
+    monkeypatch.setattr(
+        stt,
+        "get_settings",
+        lambda: SimpleNamespace(
+            stt_provider="faster_whisper",
+            whisper_model_size="base",
+            whisper_compute_type="int8",
+        ),
+    )
+    transcript = stt.transcribe_audio(b"fake-webm-bytes")
+    assert transcript == "How many leave days does E102 have"
+
+
+def test_empty_audio_raises() -> None:
+    try:
+        stt.transcribe_audio(b"")
+    except ValueError as exc:
+        assert "empty" in str(exc).lower()
+    else:
+        raise AssertionError("Expected ValueError for empty audio")
+
+
+def test_browser_tts_returns_none(monkeypatch) -> None:
+    monkeypatch.setattr(tts, "get_settings", lambda: SimpleNamespace(tts_provider="browser"))
+    assert tts.synthesize_speech("You have 8 casual leave days remaining.") is None
 
 
 def test_mcp_authorization() -> None:

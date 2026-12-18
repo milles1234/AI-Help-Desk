@@ -1,19 +1,22 @@
 """FastAPI entrypoint exposing /health, /chat, and /voice endpoints."""
 
 import base64
+import logging
 from typing import Literal
 import uuid
 
-from fastapi import FastAPI, File, Form, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from langchain_core.messages import HumanMessage
 from langgraph.types import Command
 from pydantic import BaseModel
 
+from app.config import get_settings
 from app.graph import helpdesk_graph
 from app.voice.stt import transcribe_audio
 from app.voice.tts import synthesize_speech
 
+logger = logging.getLogger(__name__)
 app = FastAPI(title="HR/IT Helpdesk Agent", version="0.1.0")
 
 app.add_middleware(
@@ -46,15 +49,24 @@ def _run_graph(
 ) -> dict:
     tid = thread_id or str(uuid.uuid4())
     config = {"configurable": {"thread_id": tid}}
-    result = helpdesk_graph.invoke(
-        {
-            "messages": [HumanMessage(content=text)],
-            "employee_id": employee_id,
-            "role": role,
-            "input_channel": input_channel,
-        },
-        config=config,
-    )
+    try:
+        result = helpdesk_graph.invoke(
+            {
+                "messages": [HumanMessage(content=text)],
+                "employee_id": employee_id,
+                "role": role,
+                "input_channel": input_channel,
+            },
+            config=config,
+        )
+    except Exception as exc:
+        logger.exception("Agent execution failed")
+        s = get_settings()
+        body = getattr(exc, "body", None)
+        detail = f"Agent execution failed (model={s.model_name}, base_url={s.llm_base_url}): {exc}"
+        if body:
+            detail = f"{detail} | body={body}"
+        raise HTTPException(status_code=500, detail=detail) from exc
 
     state_snapshot = helpdesk_graph.get_state(config)
     interrupts = []
@@ -112,7 +124,16 @@ async def voice(
     include_tts: bool = Form(True),
 ) -> dict:
     audio_bytes = await audio.read()
-    transcript = transcribe_audio(audio_bytes, filename=audio.filename or "audio.webm")
+    if not audio_bytes:
+        raise HTTPException(status_code=400, detail="Empty audio upload.")
+
+    try:
+        transcript = transcribe_audio(audio_bytes, filename=audio.filename or "audio.webm")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Speech-to-text failed")
+        raise HTTPException(status_code=500, detail=f"Speech-to-text failed: {exc}") from exc
 
     response = _run_graph(
         text=transcript,
@@ -127,8 +148,9 @@ async def voice(
     if include_tts and response["answer"]:
         try:
             tts_bytes = synthesize_speech(response["answer"])
-            response["audio_base64"] = base64.b64encode(tts_bytes).decode("ascii")
-            response["audio_mime"] = "audio/mpeg"
+            if tts_bytes:
+                response["audio_base64"] = base64.b64encode(tts_bytes).decode("ascii")
+                response["audio_mime"] = "audio/mpeg"
         except Exception as exc:
             response["tts_error"] = str(exc)
 

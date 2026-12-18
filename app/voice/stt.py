@@ -1,5 +1,6 @@
 """Speech-to-Text (STT) and spoken employee ID normalization."""
 
+from functools import lru_cache
 import io
 import re
 
@@ -54,15 +55,38 @@ def normalize_spoken_employee_id(transcript: str) -> tuple[str, bool]:
     return normalized, was_normalized
 
 
+@lru_cache(maxsize=1)
+def _get_faster_whisper_model(model_size: str, compute_type: str):
+    """Load and cache the local faster-whisper model on CPU."""
+    from faster_whisper import WhisperModel
+
+    return WhisperModel(model_size, device="cpu", compute_type=compute_type)
+
+
 def transcribe_audio(audio_bytes: bytes, filename: str = "audio.webm") -> str:
-    """Transcribe spoken audio bytes to text using configured STT provider."""
+    """Transcribe spoken audio bytes to text using the configured STT provider."""
+    if not audio_bytes:
+        raise ValueError("Recorded audio is empty.")
+
     settings = get_settings()
     provider = settings.stt_provider.lower().strip()
+
+    if provider in {"faster_whisper", "faster-whisper", "local"}:
+        model = _get_faster_whisper_model(
+            settings.whisper_model_size,
+            settings.whisper_compute_type,
+        )
+        segments, _ = model.transcribe(io.BytesIO(audio_bytes), beam_size=1)
+        raw_text = " ".join(seg.text.strip() for seg in segments if seg.text).strip()
+        if not raw_text:
+            raise ValueError("No speech detected in the recording.")
+        text, _ = normalize_spoken_employee_id(raw_text)
+        return text
 
     if provider == "whisper":
         api_key = settings.openai_api_key or settings.llm_api_key
         if not api_key:
-            raise RuntimeError("OPENAI_API_KEY is required for Whisper STT.")
+            raise RuntimeError("OPENAI_API_KEY is required for OpenAI Whisper API.")
         client = OpenAI(api_key=api_key)
         audio_file = io.BytesIO(audio_bytes)
         audio_file.name = filename

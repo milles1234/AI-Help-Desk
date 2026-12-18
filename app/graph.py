@@ -97,6 +97,7 @@ def agent_node(state: HelpdeskState) -> dict:
     llm = ChatOpenAI(
         model=settings.model_name,
         api_key=api_key,
+        base_url=settings.llm_base_url or None,
         temperature=0,
     ).bind_tools(tools)
 
