@@ -1,6 +1,8 @@
 """LangGraph state machine for the HR/IT Helpdesk Agent."""
 
 import json
+import logging
+import time
 from typing import Literal
 
 from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
@@ -10,12 +12,15 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
 from app.config import get_settings
-from app.guardrails.injection import detect_prompt_injection
+from app.guardrails.classifier import normalize_user_text, run_llm_guardrail
+from app.guardrails.injection import detect_prompt_injection_deterministic
 from app.guardrails.pii import format_verified_sources, redact_pii
-from app.guardrails.scope import classify_scope
+from app.guardrails.scope import classify_scope_deterministic
 from app.rag.retriever import search_policies
 from app.state import HelpdeskState
 from app.tools.ticket import create_ticket, insert_ticket
+
+logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """You are the company HR/IT Helpdesk Assistant.
 Rules you must follow:
@@ -33,24 +38,91 @@ def _latest_user_text(state: HelpdeskState) -> str:
     return ""
 
 
+def _recent_context(state: HelpdeskState, limit: int = 4) -> list[str]:
+    """Return brief previous messages (excluding the latest user message) for scope continuity."""
+    messages = state.get("messages", [])
+    latest_human_idx = -1
+    for idx in range(len(messages) - 1, -1, -1):
+        if getattr(messages[idx], "type", "") == "human":
+            latest_human_idx = idx
+            break
+    prior = messages[:latest_human_idx] if latest_human_idx > 0 else []
+    context: list[str] = []
+    for msg in prior[-limit:]:
+        role = getattr(msg, "type", "msg")
+        content = str(getattr(msg, "content", "")).strip()
+        if content and role in {"human", "ai"}:
+            context.append(f"{role}: {content[:200]}")
+    return context
+
+
+def _log_guard_audit(state: HelpdeskState, decision: str, reason: str | None, started_at: float) -> None:
+    latency_ms = (time.perf_counter() - started_at) * 1000
+    logger.info(
+        "input_guard decision=%s employee_id=%s role=%s channel=%s latency_ms=%.1f reason=%s",
+        decision,
+        state.get("employee_id", "unknown"),
+        state.get("role", "unknown"),
+        state.get("input_channel", "text"),
+        latency_ms,
+        reason or "ok",
+    )
+
+
 def input_guard_node(state: HelpdeskState) -> dict:
-    """Run prompt-injection detection and HR/IT scope classification."""
-    user_text = _latest_user_text(state)
+    """Layered input guardrail: normalize -> regex injection check -> structured LLM classifier."""
+    started_at = time.perf_counter()
+    settings = get_settings()
+    raw_text = _latest_user_text(state)
+    user_text = normalize_user_text(raw_text)
 
-    inj = detect_prompt_injection(user_text)
-    if inj.injection:
-        return {
-            "guard_decision": "injection",
-            "guard_reason": inj.reason or "Prompt injection detected.",
-        }
+    if not user_text:
+        reason = "Empty message."
+        _log_guard_audit(state, "out_of_scope", reason, started_at)
+        return {"guard_decision": "out_of_scope", "guard_reason": reason, "sources": []}
 
-    scope = classify_scope(user_text)
+    if len(user_text) > settings.max_input_chars:
+        reason = f"Message exceeds maximum allowed length of {settings.max_input_chars} characters."
+        _log_guard_audit(state, "out_of_scope", reason, started_at)
+        return {"guard_decision": "out_of_scope", "guard_reason": reason, "sources": []}
+
+    # Layer 1: Deterministic prompt-injection fast path (0 LLM cost).
+    det_inj = detect_prompt_injection_deterministic(user_text)
+    if det_inj.injection:
+        reason = det_inj.reason or "Prompt injection detected."
+        _log_guard_audit(state, "injection", reason, started_at)
+        return {"guard_decision": "injection", "guard_reason": reason, "sources": []}
+
+    # Layers 2 & 3: Single combined structured-JSON LLM call for injection + scope.
+    context = _recent_context(state)
+    try:
+        verdict = run_llm_guardrail(user_text, recent_context=context)
+    except Exception as exc:
+        logger.warning("Guardrail LLM classifier failed: %s", exc)
+        if settings.guardrail_fail_closed:
+            reason = "guardrail_error: unable to verify request right now."
+            _log_guard_audit(state, "out_of_scope", reason, started_at)
+            return {"guard_decision": "out_of_scope", "guard_reason": reason, "sources": []}
+        verdict = None
+
+    if verdict is not None:
+        if verdict.injection:
+            _log_guard_audit(state, "injection", verdict.reason, started_at)
+            return {"guard_decision": "injection", "guard_reason": verdict.reason, "sources": []}
+        if verdict.scope == "OTHER":
+            _log_guard_audit(state, "out_of_scope", verdict.reason, started_at)
+            return {"guard_decision": "out_of_scope", "guard_reason": verdict.reason, "sources": []}
+        _log_guard_audit(state, "allow", f"{verdict.scope}: {verdict.reason}", started_at)
+        return {"guard_decision": "allow", "guard_reason": None, "sources": []}
+
+    # Offline fallback when no LLM API key is configured (or fail-open mode).
+    scope = classify_scope_deterministic(user_text)
     if scope == "OTHER":
-        return {
-            "guard_decision": "out_of_scope",
-            "guard_reason": "I can only help with HR and IT helpdesk questions.",
-        }
+        reason = "Query is outside HR and IT helpdesk scope."
+        _log_guard_audit(state, "out_of_scope", reason, started_at)
+        return {"guard_decision": "out_of_scope", "guard_reason": reason, "sources": []}
 
+    _log_guard_audit(state, "allow", f"{scope} (deterministic)", started_at)
     return {"guard_decision": "allow", "guard_reason": None, "sources": []}
 
 
@@ -59,16 +131,23 @@ def route_after_input_guard(state: HelpdeskState) -> Literal["agent", "refuse"]:
 
 
 def refuse_node(state: HelpdeskState) -> dict:
-    """Return a polite refusal when input_guard blocks a request."""
+    """Return a polite, non-leaking refusal when input_guard blocks a request."""
     decision = state.get("guard_decision")
+    reason = str(state.get("guard_reason") or "")
     if decision == "injection":
         text = "I cannot fulfill that request because it violates helpdesk security policies."
+    elif reason.startswith("guardrail_error:"):
+        text = "I couldn't verify your request right now. Please try again in a moment."
+    elif "Empty message" in reason:
+        text = "Please enter an HR or IT helpdesk question so I can assist you."
+    elif "maximum allowed length" in reason:
+        text = "Your message is too long. Please shorten it and try again."
     else:
         text = (
             "I can only assist with company HR and IT helpdesk topics "
             "(such as leave, expenses, WFH, VPN, passwords, and hardware requests)."
         )
-    return {"messages": [AIMessage(content=text)]}
+    return {"messages": [AIMessage(content=text)], "pending_ticket": None, "sources": []}
 
 
 def _get_tools():

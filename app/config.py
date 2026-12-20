@@ -13,6 +13,11 @@ class Settings(BaseSettings):
     embedding_model: str = "gemini-embedding-001"
     embedding_dimensions: int = 1536
 
+    guardrail_model_name: str = ""
+    guardrail_timeout_seconds: float = 8.0
+    guardrail_fail_closed: bool = True
+    max_input_chars: int = 4000
+
     database_url: str = "postgresql://helpdesk:password@postgres:5432/helpdesk"
     readonly_database_url: str = "postgresql://readonly:password@postgres:5432/helpdesk"
     mcp_server_url: str = "http://mcp_server:8001/sse"
